@@ -49,6 +49,61 @@ def chunk_dict_payload(payload, max_bytes=UDP_SAFE_PAYLOAD):
     return chunks or [{}]
 
 
+MAX_PLAYER_NAME_LENGTH = 16
+
+
+def sanitize_player_name(name, fallback=None):
+    """连接时校验玩家名：必须是非空 str，去掉控制字符并限制长度，否则用 fallback/默认名"""
+    if isinstance(name, str):
+        cleaned = ''.join(ch for ch in name if ch.isprintable()).strip()
+        cleaned = cleaned[:MAX_PLAYER_NAME_LENGTH].strip()
+        if cleaned:
+            return cleaned
+    return fallback if fallback is not None else generate_default_player_name()
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    raise TypeError("expected bool")
+
+
+def _as_finite_number(value):
+    # bool 是 int 的子类，显式排除
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("expected number")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("expected finite number")
+    return value
+
+
+def _as_weapon_type(value):
+    if value in ('gun', 'melee'):
+        return value
+    raise ValueError("invalid weapon_type")
+
+
+def _as_sound_volume(value):
+    return max(0.0, min(_as_finite_number(value), 1.0))
+
+
+# 客户端 player_update 中允许写入的字段（白名单）及其校验器。
+# 其余字段（health/is_dead/ammo/armor/protection_end/team_id/name 等）均由服务端权威维护，
+# 客户端上报一律丢弃。pos 单独做范围与速度校验。
+CLIENT_WRITABLE_PLAYER_FIELDS = {
+    'angle': _as_finite_number,
+    'is_reloading': _as_bool,
+    'shooting': _as_bool,
+    'melee_attacking': _as_bool,
+    'melee_direction': _as_finite_number,
+    'weapon_type': _as_weapon_type,
+    'is_aiming': _as_bool,
+    'is_making_sound': _as_bool,
+    'sound_volume': _as_sound_volume,
+}
+
+
 class ChatMessage:
     """聊天消息类"""
     def __init__(self, player_id, player_name, message, timestamp=None):
@@ -536,6 +591,7 @@ class NetworkManager:
                     player_name = data['data']['player_name']
             elif data and isinstance(data, str):
                 player_name = data
+            player_name = sanitize_player_name(player_name)
             
             # 初始化新玩家
             spawn_pos = self.get_safe_spawn_pos()
@@ -673,12 +729,13 @@ class NetworkManager:
                     if pid in self.players:
                         if not isinstance(pdata, dict):
                             continue
+                        accepted = {}
                         # 位置必须限制在地图范围内
                         if 'pos' in pdata and isinstance(pdata['pos'], (list, tuple)) and len(pdata['pos']) == 2:
                             max_x = ROOM_SIZE * 3
-                            pdata['pos'] = [
-                                max(0, min(float(pdata['pos'][0]), max_x)),
-                                max(0, min(float(pdata['pos'][1]), max_x)),
+                            new_pos = [
+                                max(0, min(_as_finite_number(pdata['pos'][0]), max_x)),
+                                max(0, min(_as_finite_number(pdata['pos'][1]), max_x)),
                             ]
                             # 速度校验：位移/时间超上限视为瞬移作弊，忽略
                             now = time.time()
@@ -687,40 +744,24 @@ class NetworkManager:
                                 last_pos, last_time = last
                                 dt = now - last_time
                                 if dt > 0:
-                                    dx = pdata['pos'][0] - last_pos[0]
-                                    dy = pdata['pos'][1] - last_pos[1]
+                                    dx = new_pos[0] - last_pos[0]
+                                    dy = new_pos[1] - last_pos[1]
                                     max_speed = PLAYER_SPEED * 1.5 * 1.5  # 加速上限×容差
                                     if (dx * dx + dy * dy) ** 0.5 > max_speed * dt:
-                                        old_pos = self.players[pid].get('pos', pdata['pos'])
-                                        pdata['pos'] = list(old_pos)
-                            self._last_pos_check[pid] = (list(pdata['pos']), now)
-                        # 保存当前权威数据
-                        current_health = self.players[pid]['health']
-                        current_is_dead = self.players[pid]['is_dead']
-                        current_death_time = self.players[pid].get('death_time', 0)
-                        current_respawn_time = self.players[pid].get('respawn_time', 0)
-                        current_is_respawning = self.players[pid].get('is_respawning', False)
-                        current_armor = self.players[pid].get('armor', 0)
-                        current_speed_boost = self.players[pid].get('speed_boost_end_time', 0)
-                        current_damage_boost = self.players[pid].get('damage_boost_end_time', 0)
-                        current_grenades = self.players[pid].get('grenades', 0)
-                        # 弹药由服务端权威维护，不接受客户端上报值
-                        current_ammo = self.players[pid].get('ammo', MAGAZINE_SIZE)
-                        
-                        # 更新客户端发来的数据
-                        self.players[pid].update(pdata)
-                        
-                        # 恢复服务端权威数据（但允许名称更新）
-                        self.players[pid]['health'] = current_health
-                        self.players[pid]['is_dead'] = current_is_dead
-                        self.players[pid]['death_time'] = current_death_time
-                        self.players[pid]['respawn_time'] = current_respawn_time
-                        self.players[pid]['is_respawning'] = current_is_respawning
-                        self.players[pid]['armor'] = current_armor
-                        self.players[pid]['speed_boost_end_time'] = current_speed_boost
-                        self.players[pid]['damage_boost_end_time'] = current_damage_boost
-                        self.players[pid]['grenades'] = current_grenades
-                        self.players[pid]['ammo'] = current_ammo
+                                        old_pos = self.players[pid].get('pos', new_pos)
+                                        new_pos = list(old_pos)
+                            self._last_pos_check[pid] = (list(new_pos), now)
+                            accepted['pos'] = new_pos
+                        # 白名单：只接受客户端可写字段，逐个校验类型；
+                        # 权威字段（health/ammo/protection_end/team_id/name 等）直接丢弃
+                        for key, validate in CLIENT_WRITABLE_PLAYER_FIELDS.items():
+                            if key not in pdata:
+                                continue
+                            try:
+                                accepted[key] = validate(pdata[key])
+                            except (TypeError, ValueError):
+                                continue
+                        self.players[pid].update(accepted)
                     else:
                         # 服务端不通过客户端上报创建新玩家，避免伪造条目
                         continue
@@ -1751,7 +1792,12 @@ class NetworkManager:
                 return
             
             # 获取玩家名称 - 优先使用消息中包含的名称
-            player_name = chat_data.get('player_name', self.players.get(player_id, {}).get('name', f'玩家{player_id}'))
+            registered_name = self.players.get(player_id, {}).get('name', f'玩家{player_id}')
+            if self.is_server and sender_id is not None:
+                # 远端客户端的消息一律使用服务端登记名，防止冒充他人或「[系统]」
+                player_name = registered_name
+            else:
+                player_name = chat_data.get('player_name', registered_name)
             current_time = time.time()
             dedup_key = (player_id, message, bool(is_team_chat))
             self._prune_time_dict(self._recent_message_hashes, current_time, 10.0)

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: Self-tests (Python 3.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SDL_VIDEODRIVER: dummy
+      SDL_AUDIODRIVER: dummy
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # Nuitka is only needed for release packaging (main.yml), not for tests
+          grep -iv '^nuitka' requirements.txt > requirements-ci.txt
+          pip install -r requirements-ci.txt
+
+      - name: Syntax check
+        run: python -m compileall -q -x '(^|/)(\.git|\.venv|build|dist)/' .
+
+      - name: Comprehensive self-test
+        run: python test_comprehensive.py
+
+      - name: Font loading self-test
+        run: echo n | python test_ubuntu_fonts.py
