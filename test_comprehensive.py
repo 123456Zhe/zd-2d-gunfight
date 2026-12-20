@@ -14,7 +14,9 @@ try:
     from constants import *
     from player import Player
     from map import Map, Door
-    from network import NetworkManager, ChatMessage, generate_default_player_name
+    from network import (
+        NetworkManager, ChatMessage, generate_default_player_name, sanitize_player_name
+    )
     from weapons import MeleeWeapon, Bullet
     from ai_player import AIPlayer
     from utils import *
@@ -236,6 +238,68 @@ def test_network_module():
     except Exception as e:
         log_test("Network模块测试", False, str(e))
 
+def test_network_authority():
+    """测试服务端对客户端 player_update / 聊天的字段级授权（白名单）"""
+    print("\n=== 测试 Network 权威字段 ===")
+
+    try:
+        server = NetworkManager()
+        server.is_server = True
+        server.socket.close()
+        pid = 2
+        server.players[pid] = {
+            'pos': [100.0, 100.0], 'angle': 0, 'health': 100, 'ammo': 30, 'armor': 0,
+            'is_dead': False, 'protection_end': 0, 'team_id': 1, 'name': 'Alice',
+            'weapon_type': 'gun', 'is_aiming': False, 'shooting': False,
+        }
+        server._last_pos_check[pid] = ([100.0, 100.0], time.time() - 1.0)
+
+        forged = {
+            'protection_end': 9999999999, 'team_id': 7, 'health': 9999, 'ammo': 9999,
+            'armor': 9999, 'is_dead': True, 'name': 'x' * 5000, 'grenades': 99,
+            'speed_boost_end_time': 9999999999, 'evil_key': 'boom',
+            'angle': 45, 'is_aiming': True, 'shooting': True, 'weapon_type': 'melee',
+        }
+        server._update_players({str(pid): forged}, sender_id=pid)
+        p = server.players[pid]
+        log_test("拒绝伪造 protection_end", p['protection_end'] == 0)
+        log_test("拒绝伪造 team_id", p['team_id'] == 1)
+        log_test("拒绝伪造 health/ammo/armor/is_dead",
+                 p['health'] == 100 and p['ammo'] == 30 and p['armor'] == 0
+                 and p['is_dead'] is False)
+        log_test("拒绝 player_update 改名", p['name'] == 'Alice')
+        log_test("丢弃未知字段", 'evil_key' not in p and 'grenades' not in p
+                 and 'speed_boost_end_time' not in p)
+        log_test("接受客户端可写字段",
+                 p['angle'] == 45 and p['is_aiming'] is True and p['shooting'] is True
+                 and p['weapon_type'] == 'melee')
+
+        server._update_players({str(pid): {'name': {'a': 1}, 'weapon_type': 'nuke',
+                                           'angle': 'bad', 'is_aiming': 'yes'}},
+                               sender_id=pid)
+        p = server.players[pid]
+        log_test("拒绝非法类型/取值",
+                 p['name'] == 'Alice' and p['weapon_type'] == 'melee'
+                 and p['angle'] == 45 and p['is_aiming'] is True)
+
+        server._update_players({'3': {'angle': 90}}, sender_id=pid)
+        log_test("拒绝冒用他人ID创建/修改", 3 not in server.players)
+
+        log_test("连接名校验：超长截断", sanitize_player_name('a' * 100) == 'a' * 16)
+        log_test("连接名校验：控制字符",
+                 sanitize_player_name('Bo\x00b\n') == 'Bob')
+        log_test("连接名校验：非字符串回退默认名",
+                 sanitize_player_name({'x': 1}).startswith('玩家'))
+        log_test("连接名校验：空白回退", sanitize_player_name('   ', 'F') == 'F')
+
+        server._handle_chat_message(
+            {'player_id': pid, 'player_name': '[系统]', 'message': 'hi'}, sender_id=pid)
+        last = server.chat_messages[-1] if server.chat_messages else None
+        log_test("聊天冒充系统名被替换为登记名",
+                 last is not None and last.player_name == 'Alice')
+    except Exception as e:
+        log_test("Network权威字段测试", False, str(e))
+
 # ============================================================================
 # 测试 7: AI Player 模块测试
 # ============================================================================
@@ -356,6 +420,7 @@ def run_all_tests():
     test_player_module()
     test_map_module()
     test_network_module()
+    test_network_authority()
     test_ai_player_module()
     test_rl_ai_module()
     test_game_integration()
