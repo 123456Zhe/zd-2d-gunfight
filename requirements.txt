@@ -5,5 +5,5 @@ pathfinding>=1.0
 numpy>=1.26
 
 # Build tooling
-nuitka>=2.4
+nuitka>=4.4.3
 
