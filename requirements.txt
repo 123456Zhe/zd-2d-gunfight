@@ -1,5 +1,5 @@
 # Core runtime dependencies
-pygame>=2.5
+pygame>=2.6.1
 pygame-menu>=4.0
 pathfinding>=1.0
 numpy>=1.26
