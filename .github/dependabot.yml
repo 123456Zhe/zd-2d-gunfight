@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # numpy's lower bound is split by python_version marker in requirements.txt
+      # (2.5+ needs Python >=3.12, CI/release still on 3.11). A blanket Dependabot
+      # bump breaks 3.11 installs (see #16); remove this once 3.11 support is dropped.
+      - dependency-name: "numpy"
 
   - package-ecosystem: "github-actions"
     directory: "/"
